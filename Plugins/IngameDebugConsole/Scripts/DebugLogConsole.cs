@@ -26,7 +26,14 @@ namespace IngameDebugConsole
 		public readonly string signature;
 		public readonly string[] parameters;
 
-		public ConsoleMethodInfo( MethodInfo method, Type[] parameterTypes, object instance, string command, string signature, string[] parameters )
+		// Suggested values of each parameter (null if a parameter, or the whole command, has none)
+		public readonly ConsoleParameterSuggestions[] parameterSuggestions;
+
+		public ConsoleMethodInfo( MethodInfo method, Type[] parameterTypes, object instance, string command, string signature, string[] parameters ) : this( method, parameterTypes, instance, command, signature, parameters, null )
+		{
+		}
+
+		public ConsoleMethodInfo( MethodInfo method, Type[] parameterTypes, object instance, string command, string signature, string[] parameters, ConsoleParameterSuggestions[] parameterSuggestions )
 		{
 			this.method = method;
 			this.parameterTypes = parameterTypes;
@@ -34,6 +41,7 @@ namespace IngameDebugConsole
 			this.command = command;
 			this.signature = signature;
 			this.parameters = parameters;
+			this.parameterSuggestions = parameterSuggestions;
 		}
 
 		public bool IsValid()
@@ -110,6 +118,9 @@ namespace IngameDebugConsole
 
 		// Split arguments of an entered command
 		private static readonly List<string> commandArguments = new List<string>( 8 );
+
+		// Suggested values of an argument while it's being parsed
+		private static readonly List<IConsoleSuggestion> argumentSuggestions = new List<IConsoleSuggestion>( 16 );
 
 		// Command parameter delimeter groups
 		private static readonly string[] inputDelimiters = new string[] { "\"\"", "''", "{}", "()", "[]" };
@@ -463,6 +474,7 @@ namespace IngameDebugConsole
 
 			// Store the parameter types in an array
 			Type[] parameterTypes = new Type[parameters.Length];
+			ConsoleParameterSuggestions[] parameterSuggestions = null;
 			for( int i = 0; i < parameters.Length; i++ )
 			{
 				if( parameters[i].ParameterType.IsByRef )
@@ -471,8 +483,18 @@ namespace IngameDebugConsole
 					return;
 				}
 
+				ConsoleParameterSuggestions suggestions = ConsoleParameterSuggestions.Create( parameters[i], method );
+				if( suggestions != null )
+				{
+					if( parameterSuggestions == null )
+						parameterSuggestions = new ConsoleParameterSuggestions[parameters.Length];
+
+					parameterSuggestions[i] = suggestions;
+				}
+
+				// A parameter whose values come from a provider member may have a type that the console can't parse
 				Type parameterType = parameters[i].ParameterType;
-				if( parseFunctions.ContainsKey( parameterType ) || typeof( Component ).IsAssignableFrom( parameterType ) || parameterType.IsEnum || IsSupportedArrayType( parameterType ) )
+				if( parseFunctions.ContainsKey( parameterType ) || typeof( Component ).IsAssignableFrom( parameterType ) || parameterType.IsEnum || IsSupportedArrayType( parameterType ) || ( suggestions != null && suggestions.HasProvider ) )
 					parameterTypes[i] = parameterType;
 				else
 				{
@@ -554,7 +576,7 @@ namespace IngameDebugConsole
 			if( !string.IsNullOrEmpty( description ) )
 				methodSignature.Append( ": " ).Append( description );
 
-			methods.Insert( commandIndex, new ConsoleMethodInfo( method, parameterTypes, instance, command, methodSignature.ToString(), parameterSignatures ) );
+			methods.Insert( commandIndex, new ConsoleMethodInfo( method, parameterTypes, instance, command, methodSignature.ToString(), parameterSignatures, parameterSuggestions ) );
 		}
 
 		// Remove all commands with the matching command name from the console
@@ -722,7 +744,7 @@ namespace IngameDebugConsole
 						Type parameterType = methodInfo.parameterTypes[j];
 
 						object val;
-						if( ParseArgument( argument, parameterType, out val ) )
+						if( TryGetSuggestedArgument( methodInfo, j, argument, out val ) || ParseArgument( argument, parameterType, out val ) )
 							parameters[j] = val;
 						else
 						{
@@ -759,6 +781,152 @@ namespace IngameDebugConsole
 				if( OnCommandExecuted != null )
 					OnCommandExecuted( methodToExecute.command, parameters );
 			}
+		}
+
+		// If the argument is the text of one of the parameter's suggested values, returns that suggestion's value
+		private static bool TryGetSuggestedArgument( ConsoleMethodInfo methodInfo, int parameterIndex, string argument, out object output )
+		{
+			output = null;
+
+			if( methodInfo.parameterSuggestions == null || methodInfo.parameterSuggestions[parameterIndex] == null )
+				return false;
+
+			argumentSuggestions.Clear();
+			methodInfo.parameterSuggestions[parameterIndex].GetSuggestions( methodInfo.instance, argumentSuggestions );
+
+			// Exact match wins over a case-insensitive one
+			IConsoleSuggestion matchingSuggestion = null;
+			for( int i = 0; i < argumentSuggestions.Count; i++ )
+			{
+				string text = argumentSuggestions[i].GetText();
+				if( text == argument )
+				{
+					matchingSuggestion = argumentSuggestions[i];
+					break;
+				}
+
+				if( matchingSuggestion == null && text != null && caseInsensitiveComparer.Compare( text, argument, CompareOptions.IgnoreCase | CompareOptions.IgnoreNonSpace ) == 0 )
+					matchingSuggestion = argumentSuggestions[i];
+			}
+
+			argumentSuggestions.Clear();
+
+			if( matchingSuggestion == null )
+				return false;
+
+			object value = matchingSuggestion.GetValue();
+			if( !methodInfo.parameterTypes[parameterIndex].IsInstanceOfType( value ) )
+				return false;
+
+			output = value;
+			return true;
+		}
+
+		// Fills suggestions with the suggested values of the argument that commandBeforeCaret ends in (its typed part matching
+		// as a case-insensitive prefix). Returns that argument's start index in commandBeforeCaret (index of its opening delimiter
+		// if it has one, commandBeforeCaret.Length if the argument is empty), or -1 if commandBeforeCaret ends in the command name
+		// or the argument has no suggestions
+		public static int GetArgumentSuggestions( string commandBeforeCaret, List<IConsoleSuggestion> suggestions )
+		{
+			suggestions.Clear();
+
+			if( string.IsNullOrEmpty( commandBeforeCaret ) )
+				return -1;
+
+			// Split the arguments as FetchArgumentsFromCommand does, remembering where the last one starts
+			string commandName = null;
+			int argumentIndex = -1;
+			int argumentStartIndex = 0, argumentTextStartIndex = 0, argumentTextEndIndex = 0;
+			bool isArgumentOpen = false;
+			for( int i = 0; i < commandBeforeCaret.Length; i++ )
+			{
+				if( char.IsWhiteSpace( commandBeforeCaret[i] ) )
+					continue;
+
+				argumentIndex++;
+				argumentStartIndex = i;
+
+				int delimiterIndex = IndexOfDelimiterGroup( commandBeforeCaret[i] );
+				if( delimiterIndex >= 0 )
+				{
+					int endIndex = IndexOfDelimiterGroupEnd( commandBeforeCaret, delimiterIndex, i + 1 );
+					argumentTextStartIndex = i + 1;
+					argumentTextEndIndex = endIndex;
+					isArgumentOpen = endIndex >= commandBeforeCaret.Length;
+					i = ( endIndex < commandBeforeCaret.Length - 1 && commandBeforeCaret[endIndex + 1] == ',' ) ? endIndex + 1 : endIndex;
+				}
+				else
+				{
+					int endIndex = IndexOfChar( commandBeforeCaret, ' ', i + 1 );
+					argumentTextStartIndex = i;
+					argumentTextEndIndex = endIndex;
+					isArgumentOpen = endIndex >= commandBeforeCaret.Length;
+					i = endIndex;
+				}
+
+				if( argumentIndex == 0 )
+					commandName = commandBeforeCaret.Substring( argumentTextStartIndex, argumentTextEndIndex - argumentTextStartIndex );
+			}
+
+			if( argumentIndex < 0 )
+				return -1;
+
+			// The caret is after the last argument: a new, empty argument starts there
+			if( !isArgumentOpen && char.IsWhiteSpace( commandBeforeCaret[commandBeforeCaret.Length - 1] ) )
+			{
+				argumentIndex++;
+				argumentStartIndex = argumentTextStartIndex = argumentTextEndIndex = commandBeforeCaret.Length;
+			}
+
+			if( argumentIndex == 0 )
+				return -1;
+
+			string typedText = commandBeforeCaret.Substring( argumentTextStartIndex, argumentTextEndIndex - argumentTextStartIndex );
+
+			int commandIndex = FindCommandIndex( commandName );
+			if( commandIndex < 0 )
+				return -1;
+
+			int commandLastIndex = commandIndex;
+			while( commandIndex > 0 && caseInsensitiveComparer.Compare( methods[commandIndex - 1].command, commandName, CompareOptions.IgnoreCase | CompareOptions.IgnoreNonSpace ) == 0 )
+				commandIndex--;
+			while( commandLastIndex < methods.Count - 1 && caseInsensitiveComparer.Compare( methods[commandLastIndex + 1].command, commandName, CompareOptions.IgnoreCase | CompareOptions.IgnoreNonSpace ) == 0 )
+				commandLastIndex++;
+
+			bool hasSuggestionSource = false;
+			for( ; commandIndex <= commandLastIndex; commandIndex++ )
+			{
+				ConsoleMethodInfo methodInfo = methods[commandIndex];
+				if( !methodInfo.IsValid() || methodInfo.parameterSuggestions == null || methodInfo.parameterTypes.Length < argumentIndex || methodInfo.parameterSuggestions[argumentIndex - 1] == null )
+					continue;
+
+				hasSuggestionSource = true;
+
+				int firstNewSuggestionIndex = suggestions.Count;
+				methodInfo.parameterSuggestions[argumentIndex - 1].GetSuggestions( methodInfo.instance, suggestions );
+
+				// Keep the new suggestions that match the typed text and whose text isn't suggested already (by another overload)
+				int suggestionCount = firstNewSuggestionIndex;
+				for( int i = firstNewSuggestionIndex; i < suggestions.Count; i++ )
+				{
+					string text = suggestions[i].GetText();
+					if( string.IsNullOrEmpty( text ) || !caseInsensitiveComparer.IsPrefix( text, typedText, CompareOptions.IgnoreCase | CompareOptions.IgnoreNonSpace ) )
+						continue;
+
+					int j = 0;
+					while( j < suggestionCount && suggestions[j].GetText() != text )
+						j++;
+
+					if( j < suggestionCount )
+						continue;
+
+					suggestions[suggestionCount++] = suggestions[i];
+				}
+
+				suggestions.RemoveRange( suggestionCount, suggestions.Count - suggestionCount );
+			}
+
+			return hasSuggestionSource ? argumentStartIndex : -1;
 		}
 
 		public static void FetchArgumentsFromCommand( string command, List<string> commandArguments )
