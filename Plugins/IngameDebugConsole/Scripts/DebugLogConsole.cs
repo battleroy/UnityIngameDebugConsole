@@ -1068,8 +1068,21 @@ namespace IngameDebugConsole
 			}
 		}
 
+		// Returns the index right after the argument that starts at argumentStartIndex (after its closing delimiter if it has one)
+		internal static int GetArgumentEndIndex( string command, int argumentStartIndex )
+		{
+			if( argumentStartIndex >= command.Length || char.IsWhiteSpace( command[argumentStartIndex] ) )
+				return argumentStartIndex;
+
+			int delimiterIndex = IndexOfDelimiterGroup( command[argumentStartIndex] );
+			if( delimiterIndex >= 0 )
+				return Mathf.Min( IndexOfDelimiterGroupEnd( command, delimiterIndex, argumentStartIndex + 1 ) + 1, command.Length );
+
+			return IndexOfChar( command, ' ', argumentStartIndex + 1 );
+		}
+
 		// Find the index of the delimiter group that 'c' belongs to
-		private static int IndexOfDelimiterGroup( char c )
+		internal static int IndexOfDelimiterGroup( char c )
 		{
 			for( int i = 0; i < inputDelimiters.Length; i++ )
 			{

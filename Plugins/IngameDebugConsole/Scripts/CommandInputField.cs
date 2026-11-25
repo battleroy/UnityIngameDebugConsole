@@ -28,12 +28,21 @@ namespace IngameDebugConsole
         [SerializeField]
         private string commandSuggestionHighlightEnd = "</color>";
 
+        private const int MaxArgumentSuggestions = 10;
+
         private DebugLogManager manager;
 
         /// <summary>Command suggestions that match the currently entered command.</summary>
         private List<ConsoleMethodInfo> matchingCommandSuggestions;
         private List<TextMeshProUGUI> commandSuggestionInstances;
         private int visibleCommandSuggestionInstances = 0;
+
+        /// <summary>Suggested values of the argument that the caret is on. They are shown below the command's signature.</summary>
+        private List<IConsoleSuggestion> argumentSuggestions;
+        /// <summary>Start index of the argument that <see cref="argumentSuggestions"/> belong to, -1 if no values are shown.</summary>
+        private int argumentSuggestionsStartIndex = -1;
+        private int argumentSuggestionsArgumentIndex;
+        private List<IConsoleSuggestion> autoCompleteArgumentSuggestions;
 
         private List<int> commandCaretIndexIncrements;
 
@@ -45,6 +54,8 @@ namespace IngameDebugConsole
 
         /// <summary>Value of the command input field when autocomplete was first requested.</summary>
         private string autoCompleteBase;
+        /// <summary>Command up to the caret when argument autocomplete was first requested.</summary>
+        private string argumentAutoCompleteBase;
         /// <summary><c>true</c> immediately after the user presses Tab to initiate auto-complete.</summary>
         private bool hasAutoCompletedNow;
 
@@ -67,6 +78,8 @@ namespace IngameDebugConsole
 
             commandSuggestionInstances = new List<TextMeshProUGUI>(8);
             matchingCommandSuggestions = new List<ConsoleMethodInfo>(8);
+            argumentSuggestions = new List<IConsoleSuggestion>(MaxArgumentSuggestions);
+            autoCompleteArgumentSuggestions = new List<IConsoleSuggestion>(MaxArgumentSuggestions);
             commandCaretIndexIncrements = new List<int>(8);
             commandHistory = new CircularBuffer<string>(manager.commandHistorySize);
 
@@ -200,7 +213,7 @@ namespace IngameDebugConsole
         {
             if (addedChar == '\t') // Autocomplete attempt
             {
-                if (!string.IsNullOrEmpty(command))
+                if (!string.IsNullOrEmpty(command) && !TryAutoCompleteArgument(command, charIndex))
                 {
                     if (string.IsNullOrEmpty(autoCompleteBase))
                         autoCompleteBase = command;
@@ -231,7 +244,10 @@ namespace IngameDebugConsole
             RefreshCommandSuggestions(command);
 
             if (!hasAutoCompletedNow)
+            {
                 autoCompleteBase = null;
+                argumentAutoCompleteBase = null;
+            }
             else // This change was caused by autocomplete
                 hasAutoCompletedNow = false;
         }
@@ -266,6 +282,14 @@ namespace IngameDebugConsole
                     {
                         if (localPoint.y >= commandSuggestionInstances[i].rectTransform.anchoredPosition.y - commandSuggestionInstances[i].rectTransform.sizeDelta.y * commandSuggestionInstances[i].rectTransform.pivot.y)
                         {
+                            if (i > 0 && argumentSuggestionsStartIndex >= 0)
+                            {
+                                // Argument value is clicked
+                                text = ReplaceArgument(command, argumentSuggestionsStartIndex, argumentSuggestions[i - 1].GetText(), HasParameterAfter(argumentSuggestionsArgumentIndex), out int caretStringPosition);
+                                StartCoroutine(ActivateCommandInputFieldCoroutine(caretStringPosition));
+                                return;
+                            }
+
                             text = matchingCommandSuggestions[i].command + ((matchingCommandSuggestions[i].parameters.Length > 0) ? " " : null);
                             StartCoroutine(ActivateCommandInputFieldCoroutine());
                             return;
@@ -334,13 +358,37 @@ namespace IngameDebugConsole
 
             if (caretArgumentIndex != previousCaretArgumentIndex)
                 previousCaretArgumentIndex = caretArgumentIndex;
-            else if (!commandChanged || !commandNameOrParametersChanged)
+            else if (caretArgumentIndex == 0 && (!commandChanged || !commandNameOrParametersChanged))
             {
                 // Command suggestions don't need to be updated if:
                 // a) neither the entered command nor the argument that the caret is hovering has changed
                 // b) entered command has changed but command's name hasn't changed, parameter count hasn't changed and the argument
                 //    that the caret is hovering hasn't changed (i.e. user has continued typing a parameter's value)
+                // Suggested argument values depend on the text up to the caret, so they are always updated
                 return;
+            }
+
+            // Suggested values of the argument that the caret is on
+            argumentSuggestionsStartIndex = -1;
+            int argumentTypedLength = 0;
+            argumentSuggestions.Clear();
+            if (caretArgumentIndex > 0 && matchingCommandSuggestions.Count > 0)
+            {
+                caretPos = Mathf.Clamp(caretPos, 0, command.Length);
+                int argumentStartIndex = DebugLogConsole.GetArgumentSuggestions(command.Substring(0, caretPos), argumentSuggestions);
+                if (argumentStartIndex >= 0 && argumentSuggestions.Count > 0)
+                {
+                    argumentSuggestionsStartIndex = argumentStartIndex;
+                    argumentSuggestionsArgumentIndex = caretArgumentIndex;
+                    argumentTypedLength = caretPos - argumentStartIndex;
+                    if (argumentTypedLength > 0 && DebugLogConsole.IndexOfDelimiterGroup(command[argumentStartIndex]) >= 0)
+                        argumentTypedLength--;
+
+                    if (argumentSuggestions.Count > MaxArgumentSuggestions)
+                        argumentSuggestions.RemoveRange(MaxArgumentSuggestions, argumentSuggestions.Count - MaxArgumentSuggestions);
+                }
+                else
+                    argumentSuggestions.Clear();
             }
 
             if (matchingCommandSuggestions.Count == 0)
@@ -351,7 +399,9 @@ namespace IngameDebugConsole
                     commandSuggestionsContainer.gameObject.SetActive(true);
 
                 int suggestionInstancesCount = commandSuggestionInstances.Count;
-                int suggestionsCount = matchingCommandSuggestions.Count;
+
+                // When argument values are suggested, only the first matching command's signature is shown above them
+                int suggestionsCount = (argumentSuggestionsStartIndex >= 0) ? 1 + argumentSuggestions.Count : matchingCommandSuggestions.Count;
 
                 for (int i = 0; i < suggestionsCount; i++)
                 {
@@ -363,6 +413,14 @@ namespace IngameDebugConsole
                             commandSuggestionInstances[i].gameObject.SetActive(true);
 
                         visibleCommandSuggestionInstances++;
+                    }
+
+                    if (i > 0 && argumentSuggestionsStartIndex >= 0)
+                    {
+                        string argumentSuggestion = argumentSuggestions[i - 1].GetText();
+                        int highlightLength = Mathf.Min(argumentTypedLength, argumentSuggestion.Length);
+                        commandSuggestionInstances[i].text = manager.sharedStringBuilder.Clear().Append(commandSuggestionHighlightStart).Append(argumentSuggestion, 0, highlightLength).Append(commandSuggestionHighlightEnd).Append(argumentSuggestion, highlightLength, argumentSuggestion.Length - highlightLength).ToString();
+                        continue;
                     }
 
                     ConsoleMethodInfo suggestedCommand = matchingCommandSuggestions[i];
@@ -400,7 +458,96 @@ namespace IngameDebugConsole
             }
         }
 
+        // Cycles the argument that the caret is on through its suggested values. Returns false if the argument has no suggested values
+        private bool TryAutoCompleteArgument(string command, int caretStringPosition)
+        {
+            if (string.IsNullOrEmpty(argumentAutoCompleteBase))
+                argumentAutoCompleteBase = command.Substring(0, Mathf.Clamp(caretStringPosition, 0, command.Length));
+
+            // Values are filtered by the argument's text when Tab was first pressed
+            int argumentStartIndex = DebugLogConsole.GetArgumentSuggestions(argumentAutoCompleteBase, autoCompleteArgumentSuggestions);
+            if (argumentStartIndex < 0 || autoCompleteArgumentSuggestions.Count == 0)
+            {
+                argumentAutoCompleteBase = null;
+                return false;
+            }
+
+            // Pick the value after the one that is in the argument now
+            int argumentEndIndex = DebugLogConsole.GetArgumentEndIndex(command, argumentStartIndex);
+            string argument = command.Substring(argumentStartIndex, argumentEndIndex - argumentStartIndex);
+            int suggestionIndex = 0;
+            for (int i = 0; i < autoCompleteArgumentSuggestions.Count; i++)
+            {
+                if (FormatArgument(autoCompleteArgumentSuggestions[i].GetText()) == argument)
+                {
+                    suggestionIndex = (i + 1) % autoCompleteArgumentSuggestions.Count;
+                    break;
+                }
+            }
+
+            string autoCompletedCommand = ReplaceArgument(command, argumentStartIndex, autoCompleteArgumentSuggestions[suggestionIndex].GetText(), false, out int autoCompletedCaretPosition);
+            autoCompleteArgumentSuggestions.Clear();
+
+            if (autoCompletedCommand != command)
+            {
+                hasAutoCompletedNow = true;
+                text = autoCompletedCommand;
+            }
+
+            stringPosition = autoCompletedCaretPosition;
+            return true;
+        }
+
+        // Returns the command with the argument that starts at argumentStartIndex replaced by value
+        private string ReplaceArgument(string command, int argumentStartIndex, string value, bool appendSeparator, out int caretStringPosition)
+        {
+            value = FormatArgument(value);
+
+            int argumentEndIndex = DebugLogConsole.GetArgumentEndIndex(command, argumentStartIndex);
+            string rest = command.Substring(argumentEndIndex);
+            caretStringPosition = argumentStartIndex + value.Length;
+            if (appendSeparator)
+            {
+                if (rest.Length == 0 || !char.IsWhiteSpace(rest[0]))
+                    value += " ";
+
+                caretStringPosition++;
+            }
+
+            return command.Substring(0, argumentStartIndex) + value + rest;
+        }
+
+        // Wraps the value in quotes if it contains whitespace so that it stays a single argument
+        private static string FormatArgument(string value)
+        {
+            for (int i = 0; i < value.Length; i++)
+            {
+                if (char.IsWhiteSpace(value[i]))
+                    return "\"" + value + "\"";
+            }
+
+            return value;
+        }
+
+        // Whether any of the matching commands has a parameter after the argument at argumentIndex (0: command name)
+        private bool HasParameterAfter(int argumentIndex)
+        {
+            for (int i = 0; i < matchingCommandSuggestions.Count; i++)
+            {
+                if (matchingCommandSuggestions[i].parameters.Length > argumentIndex)
+                    return true;
+            }
+
+            return false;
+        }
+
         public IEnumerator ActivateCommandInputFieldCoroutine()
+        {
+            return ActivateCommandInputFieldCoroutine(-1);
+        }
+
+        /// <param name="caretStringPosition">Caret's position after the activation, -1 for the end of the text.</param>
+        public IEnumerator ActivateCommandInputFieldCoroutine(int caretStringPosition)
         {
             yield return null;
 
@@ -413,7 +560,11 @@ namespace IngameDebugConsole
             /// Wait for <see cref="TMP_InputField.LateUpdate"/> because input field's activation is handled there.
             yield return null;
 
-            MoveTextEnd(false);
+            if (caretStringPosition < 0)
+                MoveTextEnd(false);
+            else
+                stringPosition = caretStringPosition;
+
             this.onFocusSelectAll = onFocusSelectAll;
         }
     }
