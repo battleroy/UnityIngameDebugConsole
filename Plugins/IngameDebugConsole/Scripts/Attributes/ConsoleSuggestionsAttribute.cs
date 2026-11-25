@@ -20,12 +20,12 @@ namespace IngameDebugConsole
 		public ConsoleSuggestionsAttribute( string memberName )
 		{
 			this.memberName = memberName;
-			m_values = new string[0];
+			m_values = Array.Empty<string>();
 		}
 
 		public ConsoleSuggestionsAttribute( string[] values )
 		{
-			m_values = values ?? new string[0];
+			m_values = values ?? Array.Empty<string>();
 		}
 	}
 }
